@@ -1,0 +1,24 @@
+# Render (https://render.com) -> New > Blueprint, pilih repositori ini
+services:
+  - type: web
+    name: dashboard-kinerja-mikro
+    runtime: python
+    plan: starter            # disk persisten butuh paket berbayar; untuk uji coba boleh "free" dan hapus bagian disk
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --workers 1 --threads 4 --timeout 300 --bind 0.0.0.0:$PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: DATA_DIR
+        value: /var/data
+      - key: UPLOAD_TOKEN
+        generateValue: true  # lihat nilainya di tab Environment
+      - key: BASIC_AUTH_USER
+        sync: false          # isi sendiri di dashboard Render
+      - key: BASIC_AUTH_PASS
+        sync: false
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 2
