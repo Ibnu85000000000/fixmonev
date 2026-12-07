@@ -9,7 +9,7 @@ Variabel lingkungan (semuanya opsional):
   ALLOW_OPEN_UPLOAD=1  izinkan unggah tanpa kata sandi (hanya untuk pemakaian lokal)
   BASIC_AUTH_USER / BASIC_AUTH_PASS  kunci seluruh website dengan nama pengguna dan kata sandi
 """
-import os, io, gzip, glob, hmac, shutil, hashlib, tempfile, threading
+import os, gzip, glob, hmac, time, shutil, hashlib, tempfile, threading, traceback, html as H
 from flask import Flask, Response, request, redirect, abort
 from build_dashboard import build_html
 
@@ -22,7 +22,10 @@ TOKEN = os.environ.get("UPLOAD_TOKEN", "")
 OPEN_UPLOAD = os.environ.get("ALLOW_OPEN_UPLOAD") == "1"
 AUTH_USER, AUTH_PASS = os.environ.get("BASIC_AUTH_USER", ""), os.environ.get("BASIC_AUTH_PASS", "")
 
-os.makedirs(HDIR, exist_ok=True)
+try:
+    os.makedirs(HDIR, exist_ok=True)
+except OSError as e:  # mis. DATA_DIR menunjuk lokasi yang tidak bisa ditulis
+    print("PERINGATAN: tidak bisa membuat", HDIR, e)
 if os.path.abspath(DATA) != os.path.abspath(SEED):  # disk persisten baru: salin data bawaan sekali saja
     for src in [os.path.join(SEED, "monitoring.xlsx")] + glob.glob(os.path.join(SEED, "harian", "*.xlsx")):
         dst = os.path.join(DATA, os.path.relpath(src, SEED))
@@ -33,7 +36,7 @@ if os.path.abspath(DATA) != os.path.abspath(SEED):  # disk persisten baru: salin
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 200 * 1024 * 1024
 _lock = threading.Lock()
-_cache = {"sig": None, "raw": b"", "gz": b"", "etag": ""}
+_cache = {"sig": None, "raw": b"", "gz": b"", "etag": "", "err": "", "secs": 0, "built": 0}
 
 
 def harian():
@@ -51,9 +54,35 @@ def store(html):
 
 def page():
     with _lock:
-        if _cache["sig"] != signature():
-            store(build_html(XLSX, harian()))
+        sig = signature()
+        if _cache["sig"] != sig:
+            t = time.time()
+            try:
+                if not os.path.exists(XLSX):
+                    raise FileNotFoundError("File monitoring utama (monitoring.xlsx) belum ada di server")
+                store(build_html(XLSX, harian()))
+                _cache.update(err="", secs=round(time.time() - t, 1), built=time.time())
+            except Exception as e:  # jangan 500: tampilkan penyebabnya di halaman
+                traceback.print_exc()
+                _cache.update(sig=sig, raw=b"", gz=b"", etag="", err=f"{type(e).__name__}: {e}")
         return _cache
+
+
+def info_rows():
+    fs = [XLSX] + harian()
+    return "".join(f"<tr><td>{H.escape(os.path.relpath(f, DATA))}</td><td>{'%.1f MB' % (os.path.getsize(f) / 1e6) if os.path.exists(f) else '<b>TIDAK ADA</b>'}</td></tr>" for f in fs)
+
+
+def status_page(title, extra=""):
+    c = _cache
+    up = '<a href="/upload">Buka halaman unggah</a>' if upload_allowed() else "Unggah dimatikan: atur variabel <code>UPLOAD_TOKEN</code> di hosting, lalu buka <code>/upload</code>."
+    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>{title}</title><body style="font:15px/1.5 system-ui;max-width:640px;margin:32px auto;padding:0 16px">
+<h2>{title}</h2>{extra}
+<p><b>Folder data:</b> <code>{H.escape(DATA)}</code></p>
+<table border=1 cellpadding=6 style="border-collapse:collapse"><tr><th>File</th><th>Ukuran</th></tr>{info_rows()}</table>
+<p><b>Status terakhir:</b> {H.escape(c['err']) if c['err'] else ('berhasil dibangun dalam %s detik' % c['secs'] if c['raw'] else 'belum dibangun (tunggu sebentar lalu muat ulang)')}</p>
+<p>{up}</p><p><a href="/">Muat ulang dashboard</a></p>"""
 
 
 @app.before_request
@@ -79,6 +108,14 @@ def healthz():
     return "ok"
 
 
+@app.get("/status")
+def status():
+    page()
+    if TOKEN and not (AUTH_USER and AUTH_PASS) and not hmac.compare_digest(request.args.get("token", ""), TOKEN):
+        abort(403)  # tanpa login bawaan, info ini hanya untuk pemegang UPLOAD_TOKEN: /status?token=...
+    return Response(status_page("Status data"), mimetype="text/html")
+
+
 @app.get("/robots.txt")
 def robots():
     return Response("User-agent: *\nDisallow: /\n", mimetype="text/plain")
@@ -87,6 +124,8 @@ def robots():
 @app.get("/")
 def index():
     c = page()
+    if c["err"]:
+        return Response(status_page("Data belum terbaca", "<p>Dashboard belum bisa dibuat. Penyebab di bawah. Biasanya file Excel belum ikut terunggah ke server.</p>"), 503)
     body, headers = c["raw"], {"Cache-Control": "no-cache", "Vary": "Accept-Encoding"}
     if "gzip" in request.headers.get("Accept-Encoding", ""):
         body, headers["Content-Encoding"] = c["gz"], "gzip"
@@ -124,6 +163,8 @@ def upload():
     tmp = tempfile.mkdtemp(dir=DATA)
     try:
         new_main = XLSX
+        if not main and not os.path.exists(XLSX):
+            abort(400, "File monitoring utama belum ada di server: unggah juga file monitoring utama (.xlsx)")
         if main:
             new_main = os.path.join(tmp, "monitoring.xlsx")
             main.save(new_main)
@@ -140,6 +181,8 @@ def upload():
                 os.replace(keep[os.path.basename(f.filename)], os.path.join(HDIR, os.path.basename(f.filename)))
             store(html)
     except Exception as e:
+        if getattr(e, "code", None):
+            raise
         abort(400, f"File tidak sesuai format: {e}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
